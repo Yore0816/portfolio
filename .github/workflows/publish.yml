@@ -1,0 +1,64 @@
+name: Publish verified portfolio
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [portfolio-sha256.txt]
+permissions:
+  contents: write
+concurrency: portfolio-publication
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify and assemble the public files
+        shell: python
+        run: |
+          import concurrent.futures, hashlib, pathlib, re, shutil, time, urllib.parse, urllib.request
+          root = pathlib.Path("release")
+          root.mkdir()
+          source = "https://frosty-resonance-2101.wl1047592689.workers.dev/"
+          def prepare(line):
+              digest, name = line.split("  ", 1)
+              rel = pathlib.PurePosixPath(name)
+              if rel.is_absolute() or ".." in rel.parts or not re.fullmatch(r"[a-f0-9]{64}", digest):
+                  raise ValueError(name)
+              dest = root / rel
+              dest.parent.mkdir(exist_ok=True, parents=True)
+              if name in ("index.html", "gallery.html"):
+                  shutil.copyfile(name, dest)
+              elif rel.parts[0] in ("pages", "downloads"):
+                  for attempt in range(3):
+                      try:
+                          url = source + urllib.parse.quote(name)
+                          with urllib.request.urlopen(url, timeout=45) as remote, dest.open("wb") as local:
+                              shutil.copyfileobj(remote, local)
+                          break
+                      except OSError:
+                          if attempt == 2: raise
+                          time.sleep(2 ** attempt)
+              else:
+                  raise ValueError(name)
+              if hashlib.sha256(dest.read_bytes()).hexdigest() != digest:
+                  raise ValueError("Different content: " + name)
+          entries = pathlib.Path("portfolio-sha256.txt").read_text(encoding="utf-8").splitlines()
+          if len(entries) != 864: raise ValueError("Incomplete portfolio")
+          with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+              list(pool.map(prepare, entries))
+          (root / ".nojekyll").touch()
+          print("Verified all 864 portfolio files")
+      - name: Publish static branch
+        shell: bash
+        run: |
+          git switch --orphan verified-release
+          cp -a release/. .
+          git add -- .nojekyll index.html gallery.html pages downloads
+          git -c user.name='Portfolio publisher' -c user.email='noreply@localhost' commit -qm "Publish verified portfolio"
+          if git ls-remote --exit-code --heads origin portfolio-site; then
+            git fetch --depth=1 origin portfolio-site
+            git diff --quiet HEAD FETCH_HEAD -- .nojekyll index.html gallery.html pages downloads
+          else
+            git push origin HEAD:refs/heads/portfolio-site
+          fi
